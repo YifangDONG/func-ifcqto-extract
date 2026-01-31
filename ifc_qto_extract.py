@@ -1,14 +1,18 @@
 """
 IFC Qto Extract Node
 
-This node extracts quantity take-off (Qto) data from IFC files for specified element types.
+Extract Length and Volume quantities from IFC elements using the Data Fallback Strategy:
+1. Qto_* Property Sets (most accurate)
+2. Pset_* Property Sets
+3. Type Definition properties
+4. Geometry Calculation (fallback)
 
 Input:
     - ifc_file_path: Path to the IFC file
-    - element_types: List of IFC element types to extract (e.g., ["IfcPile", "IfcWall"])
+    - element_types: List of IFC element types (e.g., ["IfcPile", "IfcWall"])
 
 Output:
-    - List of elements with GUID, type, length, and volume quantities
+    - List of elements with GUID, type, name, length, volume, and source tracking
 """
 
 from typing import Set, List, Dict, Optional, Any, Tuple
@@ -19,7 +23,7 @@ import json
 import ifcopenshell
 import ifcopenshell.util.element
 
-# Optional geometry imports - only needed for geometry-based calculations
+# Optional geometry imports
 try:
     import ifcopenshell.geom
     import numpy as np
@@ -28,6 +32,8 @@ except ImportError:
     HAS_GEOMETRY_SUPPORT = False
     np = None  # type: ignore
 
+
+# ============ Enums (from SKILL.md) ============
 
 class IFCVersion(Enum):
     """Supported IFC versions"""
@@ -48,19 +54,20 @@ class IFCSemanticLayer(Enum):
     MATERIAL = "material"
 
 
+# ============ Data Structure (with Source Tracking) ============
+
 @dataclass
 class QtoResult:
-    """Result structure for quantity extraction"""
+    """Result structure for quantity extraction with source tracking"""
     guid: str
     ifc_type: str
     name: Optional[str] = None
     length: Optional[float] = None
-    length_source: Optional[str] = None  # "Qto_*.Property" or "geometry_calculated"
+    length_source: Optional[str] = None
     volume: Optional[float] = None
-    volume_source: Optional[str] = None  # "Qto_*.Property" or "geometry_calculated"
+    volume_source: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary for JSON serialization"""
         return {
             "guid": self.guid,
             "type": self.ifc_type,
@@ -72,17 +79,92 @@ class QtoResult:
         }
 
 
-class IFCQtoExtractNode:
+# ============ Geometry Mixin (from geometry.md) ============
+
+class GeometryMixin:
+    """Mixin for geometry-enabled nodes - caches settings for performance"""
+    
+    _geom_settings = None  # Class-level cache
+    
+    @classmethod
+    def get_geom_settings(cls):
+        """Get cached geometry settings"""
+        if cls._geom_settings is None and HAS_GEOMETRY_SUPPORT:
+            cls._geom_settings = ifcopenshell.geom.settings()
+        return cls._geom_settings
+    
+    def create_shape(self, element):
+        """Create geometry shape for element"""
+        settings = self.get_geom_settings()
+        return ifcopenshell.geom.create_shape(settings, element)
+    
+    def get_mesh_data(self, element) -> Tuple[Optional[Any], Optional[Any]]:
+        """Extract vertices and faces from element geometry"""
+        if not HAS_GEOMETRY_SUPPORT:
+            return None, None
+        try:
+            shape = self.create_shape(element)
+            geometry = shape.geometry
+            
+            verts = geometry.verts
+            faces = geometry.faces
+            
+            vertices = np.array(verts).reshape(-1, 3)
+            triangles = np.array(faces).reshape(-1, 3)
+            
+            return vertices, triangles
+        except Exception:
+            return None, None
+    
+    def get_bounding_box(self, element) -> Optional[Dict[str, float]]:
+        """Get element bounding box dimensions"""
+        vertices, _ = self.get_mesh_data(element)
+        if vertices is None:
+            return None
+        
+        min_coords = vertices.min(axis=0)
+        max_coords = vertices.max(axis=0)
+        dimensions = max_coords - min_coords
+        
+        return {
+            'width': float(dimensions[0]),
+            'depth': float(dimensions[1]),
+            'height': float(dimensions[2])
+        }
+    
+    def calculate_volume(self, element) -> Optional[float]:
+        """Calculate volume using signed tetrahedron method (vectorized)"""
+        vertices, triangles = self.get_mesh_data(element)
+        if vertices is None or triangles is None:
+            return None
+        
+        v0 = vertices[triangles[:, 0]]
+        v1 = vertices[triangles[:, 1]]
+        v2 = vertices[triangles[:, 2]]
+        
+        cross = np.cross(v1, v2)
+        volume = np.sum(np.einsum('ij,ij->i', v0, cross)) / 6.0
+        
+        return abs(float(volume))
+
+
+# ============ Main Node Class ============
+
+class IFCQtoExtractNode(GeometryMixin):
     """
-    Node for extracting quantity take-off (Qto) data from IFC files.
+    Node for extracting Qto (Length and Volume) from IFC elements.
     
-    Extracts Length and Volume quantities from Qto_* property sets
-    for specified IFC element types.
+    Uses Data Fallback Strategy:
+    1. Qto_* Property Sets
+    2. Pset_* Property Sets  
+    3. Type Definition
+    4. Geometry Calculation
     
-    Semantic Layers: PHYSICAL, PROPERTY
+    Semantic Layers: PHYSICAL, PROPERTY, GEOMETRY
     Supported Versions: IFC2X3, IFC4, IFC4X3
     """
     
+    # Required declarations (from SKILL.md)
     SUPPORTED_VERSIONS: Set[IFCVersion] = {
         IFCVersion.IFC2X3, 
         IFCVersion.IFC4, 
@@ -90,50 +172,37 @@ class IFCQtoExtractNode:
     }
     SEMANTIC_LAYERS: Set[IFCSemanticLayer] = {
         IFCSemanticLayer.PHYSICAL, 
-        IFCSemanticLayer.PROPERTY
+        IFCSemanticLayer.PROPERTY,
+        IFCSemanticLayer.GEOMETRY
     }
     
-    # Common quantity property names to search for
-    LENGTH_PROPERTIES = ["Length", "NominalLength", "GrossLength", "NetLength"]
-    VOLUME_PROPERTIES = ["Volume", "GrossVolume", "NetVolume", "NominalVolume"]
+    # Quantity names to search
+    LENGTH_NAMES = ["Length", "NominalLength", "GrossLength", "NetLength", "Height"]
+    VOLUME_NAMES = ["Volume", "GrossVolume", "NetVolume", "NominalVolume"]
     
     def __init__(self, file_path: Optional[str] = None):
-        """
-        Initialize the Qto extraction node.
+        if not self.SEMANTIC_LAYERS:
+            raise ValueError(f"{self.__class__.__name__} must declare SEMANTIC_LAYERS")
         
-        Args:
-            file_path: Optional path to IFC file to load immediately
-        """
         self._ifc: Optional[ifcopenshell.file] = None
         self._file_path: Optional[str] = None
-        self._geom_settings = None  # Cached geometry settings
         
         if file_path:
             self.load(file_path)
     
     def load(self, file_path: str) -> 'IFCQtoExtractNode':
-        """
-        Load an IFC file.
-        
-        Args:
-            file_path: Path to the IFC file
-            
-        Returns:
-            Self for method chaining
-        """
+        """Load IFC file"""
         self._ifc = ifcopenshell.open(file_path)
         self._file_path = file_path
         self._validate_version()
         return self
     
     def _validate_version(self) -> None:
-        """Validate that the IFC version is supported"""
+        """Validate IFC version is supported"""
         if not self._ifc:
             return
-            
         schema = self._ifc.schema
         version = self._detect_version(schema)
-        
         if version and version not in self.SUPPORTED_VERSIONS:
             raise ValueError(f"IFC version {schema} not supported")
     
@@ -147,133 +216,83 @@ class IFCQtoExtractNode:
             return IFCVersion.IFC4
         return None
     
-    def _get_qto_psets(self, element) -> Dict[str, Dict[str, Any]]:
-        """
-        Get all Qto_* property sets for an element.
-        
-        Args:
-            element: IFC element to get quantities from
-            
-        Returns:
-            Dictionary of Qto property sets
-        """
-        # qtos_only=True already filters for IfcElementQuantity (Qto_* sets)
-        return ifcopenshell.util.element.get_psets(element, qtos_only=True)
+    # ============ Data Fallback Strategy (from geometry.md) ============
     
-    def _find_quantity(
+    def get_quantity_with_fallback(
         self, 
-        qto_psets: Dict[str, Dict[str, Any]], 
-        property_names: List[str]
+        element, 
+        quantity_names: List[str],
+        use_geometry: bool = True
     ) -> Tuple[Optional[float], Optional[str]]:
         """
-        Find a quantity value from Qto property sets.
-        
-        Args:
-            qto_psets: Dictionary of Qto property sets
-            property_names: List of property names to search for
-            
-        Returns:
-            Tuple of (value, full_qto_name) or (None, None) if not found
+        Get quantity value with fallback strategy.
+        Returns (value, source) tuple.
         """
-        for qto_name, properties in qto_psets.items():
-            for prop_name in property_names:
-                if prop_name in properties:
-                    value = properties[prop_name]
-                    if value is not None:
-                        full_name = f"{qto_name}.{prop_name}"
-                        return (value, full_name)
+        # 1. Try Qto property sets first
+        qtos = ifcopenshell.util.element.get_psets(element, qtos_only=True)
+        for qto_name, props in qtos.items():
+            for qty_name in quantity_names:
+                if qty_name in props and props[qty_name] is not None:
+                    return (props[qty_name], f"{qto_name}.{qty_name}")
+        
+        # 2. Try regular property sets
+        psets = ifcopenshell.util.element.get_psets(element, psets_only=True)
+        for pset_name, props in psets.items():
+            for qty_name in quantity_names:
+                if qty_name in props and props[qty_name] is not None:
+                    return (props[qty_name], f"{pset_name}.{qty_name}")
+        
+        # 3. Try type definition properties
+        element_type = ifcopenshell.util.element.get_type(element)
+        if element_type:
+            type_psets = ifcopenshell.util.element.get_psets(element_type)
+            for pset_name, props in type_psets.items():
+                for qty_name in quantity_names:
+                    if qty_name in props and props[qty_name] is not None:
+                        return (props[qty_name], f"Type:{pset_name}.{qty_name}")
+        
+        # 4. No property found - geometry fallback will be handled separately
         return (None, None)
     
-    def _calculate_mesh_volume(self, verts: List[float], faces: List[int]) -> Optional[float]:
-        """
-        Calculate volume of a mesh using signed tetrahedron method (vectorized).
+    def get_length_with_fallback(self, element) -> Tuple[Optional[float], Optional[str]]:
+        """Get length using fallback strategy, with geometry calculation as last resort"""
+        # Try property-based sources first
+        value, source = self.get_quantity_with_fallback(element, self.LENGTH_NAMES)
+        if value is not None:
+            return (value, source)
         
-        Args:
-            verts: Flat list of vertex coordinates [x1,y1,z1,x2,y2,z2,...]
-            faces: Flat list of face indices [f1v1,f1v2,f1v3,f2v1,...]
-            
-        Returns:
-            Absolute volume of the mesh, or None if geometry support unavailable
-        """
-        if not HAS_GEOMETRY_SUPPORT:
-            return None
-            
-        vertices = np.array(verts).reshape(-1, 3)
-        triangles = np.array(faces).reshape(-1, 3)
+        # Fallback to geometry: use bounding box height (Z-axis for vertical elements)
+        bbox = self.get_bounding_box(element)
+        if bbox:
+            return (bbox['height'], "geometry_calculated")
         
-        # Vectorized volume calculation using signed tetrahedron method
-        v0 = vertices[triangles[:, 0]]
-        v1 = vertices[triangles[:, 1]]
-        v2 = vertices[triangles[:, 2]]
-        
-        # Cross product of v1 and v2, then dot with v0
-        cross = np.cross(v1, v2)
-        volume = np.sum(np.einsum('ij,ij->i', v0, cross)) / 6.0
-        
-        return abs(float(volume))
+        return (None, None)
     
-    def _get_geom_settings(self):
-        """Get cached geometry settings, creating if needed."""
-        if self._geom_settings is None and HAS_GEOMETRY_SUPPORT:
-            self._geom_settings = ifcopenshell.geom.settings()
-        return self._geom_settings
-    
-    def _calculate_geometry_quantities(self, element) -> Tuple[Optional[float], Optional[float]]:
-        """
-        Calculate length and volume from element geometry.
+    def get_volume_with_fallback(self, element) -> Tuple[Optional[float], Optional[str]]:
+        """Get volume using fallback strategy, with geometry calculation as last resort"""
+        # Try property-based sources first
+        value, source = self.get_quantity_with_fallback(element, self.VOLUME_NAMES)
+        if value is not None:
+            return (value, source)
         
-        Args:
-            element: IFC element with geometry
-            
-        Returns:
-            Tuple of (length, volume) calculated from geometry, or (None, None) on error
-        """
-        if not HAS_GEOMETRY_SUPPORT:
-            return (None, None)
+        # Fallback to geometry calculation
+        volume = self.calculate_volume(element)
+        if volume is not None:
+            return (volume, "geometry_calculated")
         
-        try:
-            settings = self._get_geom_settings()
-            shape = ifcopenshell.geom.create_shape(settings, element)
-            geometry = shape.geometry
-            
-            verts = geometry.verts
-            faces = geometry.faces
-            
-            if not verts or not faces:
-                return (None, None)
-            
-            # Calculate bounding box for length (using Z-axis as default length direction)
-            vertices = np.array(verts).reshape(-1, 3)
-            min_coords = vertices.min(axis=0)
-            max_coords = vertices.max(axis=0)
-            
-            # Length is typically the longest dimension or Z-axis for vertical elements like piles
-            dimensions = max_coords - min_coords
-            length = float(dimensions[2])  # Z-axis for piles, columns, etc.
-            
-            # Calculate volume from mesh
-            volume = self._calculate_mesh_volume(verts, faces)
-            
-            return (length, volume)
-            
-        except Exception:
-            return (None, None)
+        return (None, None)
     
-    def extract_qto(
-        self, 
-        element_types: List[str],
-        calculate_from_geometry: bool = True
-    ) -> List[QtoResult]:
+    # ============ Main Extraction Method ============
+    
+    def extract_qto(self, element_types: List[str]) -> List[QtoResult]:
         """
         Extract Qto data for specified element types.
         
         Args:
             element_types: List of IFC element types (e.g., ["IfcPile", "IfcWall"])
-            calculate_from_geometry: If True, calculate length/volume from geometry
-                                     when Qto properties are not available (default: True)
             
         Returns:
-            List of QtoResult objects with extracted quantities
+            List of QtoResult objects with extracted quantities and source tracking
         """
         if not self._ifc:
             raise ValueError("No IFC file loaded. Call load() first.")
@@ -284,25 +303,11 @@ class IFCQtoExtractNode:
             elements = self._ifc.by_type(element_type)
             
             for element in elements:
-                qto_psets = self._get_qto_psets(element)
+                # Get length with fallback
+                length, length_source = self.get_length_with_fallback(element)
                 
-                # Find length quantity from Qto
-                length, length_source = self._find_quantity(qto_psets, self.LENGTH_PROPERTIES)
-                
-                # Find volume quantity from Qto
-                volume, volume_source = self._find_quantity(qto_psets, self.VOLUME_PROPERTIES)
-                
-                # Fallback to geometry calculation if Qto not available
-                if calculate_from_geometry and (length is None or volume is None):
-                    geom_length, geom_volume = self._calculate_geometry_quantities(element)
-                    
-                    if length is None and geom_length is not None:
-                        length = geom_length
-                        length_source = "geometry_calculated"
-                    
-                    if volume is None and geom_volume is not None:
-                        volume = geom_volume
-                        volume_source = "geometry_calculated"
+                # Get volume with fallback
+                volume, volume_source = self.get_volume_with_fallback(element)
                 
                 result = QtoResult(
                     guid=element.GlobalId,
@@ -318,52 +323,11 @@ class IFCQtoExtractNode:
         
         return results
     
-    def extract_qto_json(
-        self, 
-        element_types: List[str],
-        calculate_from_geometry: bool = True
-    ) -> str:
-        """
-        Extract Qto data and return as JSON string.
-        
-        Args:
-            element_types: List of IFC element types
-            calculate_from_geometry: If True, calculate from geometry when Qto not available
-            
-        Returns:
-            JSON string with extracted quantities
-        """
-        results = self.extract_qto(element_types, calculate_from_geometry)
-        
-        output = {
-            "elements": [r.to_dict() for r in results],
-            "metadata": {
-                "schema": self._ifc.schema if self._ifc else None,
-                "file_path": self._file_path,
-                "element_types": element_types,
-                "count": len(results),
-                "geometry_fallback_enabled": calculate_from_geometry
-            }
-        }
-        
-        return json.dumps(output, indent=2, ensure_ascii=False)
+    # ============ JSON Output (from SKILL.md) ============
     
-    def extract_qto_dict(
-        self, 
-        element_types: List[str],
-        calculate_from_geometry: bool = True
-    ) -> Dict[str, Any]:
-        """
-        Extract Qto data and return as dictionary.
-        
-        Args:
-            element_types: List of IFC element types
-            calculate_from_geometry: If True, calculate from geometry when Qto not available
-            
-        Returns:
-            Dictionary with extracted quantities
-        """
-        results = self.extract_qto(element_types, calculate_from_geometry)
+    def extract_qto_dict(self, element_types: List[str]) -> Dict[str, Any]:
+        """Extract Qto data and return as dictionary"""
+        results = self.extract_qto(element_types)
         
         return {
             "elements": [r.to_dict() for r in results],
@@ -371,75 +335,55 @@ class IFCQtoExtractNode:
                 "schema": self._ifc.schema if self._ifc else None,
                 "file_path": self._file_path,
                 "element_types": element_types,
-                "count": len(results),
-                "geometry_fallback_enabled": calculate_from_geometry
+                "count": len(results)
             }
         }
+    
+    def extract_qto_json(self, element_types: List[str]) -> str:
+        """Extract Qto data and return as JSON string"""
+        return json.dumps(self.extract_qto_dict(element_types), indent=2, ensure_ascii=False)
 
 
-# Convenience function for simple usage
-def extract_ifc_qto(
-    ifc_file_path: str, 
-    element_types: List[str],
-    calculate_from_geometry: bool = True
-) -> Dict[str, Any]:
+# ============ Convenience Function ============
+
+def extract_ifc_qto(ifc_file_path: str, element_types: List[str]) -> Dict[str, Any]:
     """
     Extract Qto (Length and Volume) from IFC file for specified element types.
     
-    This is a convenience function that wraps IFCQtoExtractNode.
+    Uses Data Fallback Strategy:
+    1. Qto_* Property Sets (most accurate)
+    2. Pset_* Property Sets
+    3. Type Definition properties
+    4. Geometry Calculation (fallback)
     
     Args:
         ifc_file_path: Path to the IFC file
         element_types: List of IFC element types (e.g., ["IfcPile", "IfcWall"])
-        calculate_from_geometry: If True, calculate length/volume from geometry
-                                 when Qto properties are not available (default: True)
         
     Returns:
-        Dictionary containing:
-        - elements: List of dicts with guid, type, name, length, volume, source info
-        - metadata: Schema version, file path, count
-        
-    Example:
-        >>> result = extract_ifc_qto("model.ifc", ["IfcPile", "IfcColumn"])
-        >>> for elem in result["elements"]:
-        ...     print(f"{elem['guid']}: Length={elem['length']} ({elem['length_source']})")
+        Dictionary with elements (guid, type, name, length, volume, sources) and metadata
     """
     node = IFCQtoExtractNode(ifc_file_path)
-    return node.extract_qto_dict(element_types, calculate_from_geometry)
+    return node.extract_qto_dict(element_types)
 
 
-# CLI support
+# ============ CLI Support ============
+
 if __name__ == "__main__":
     import sys
     import argparse
     
     parser = argparse.ArgumentParser(
-        description="Extract Qto (Length and Volume) quantities from IFC files"
+        description="Extract Qto (Length and Volume) from IFC files with fallback to geometry"
     )
-    parser.add_argument(
-        "ifc_file", 
-        help="Path to the IFC file"
-    )
-    parser.add_argument(
-        "element_types", 
-        nargs="+", 
-        help="IFC element types to extract (e.g., IfcPile IfcWall)"
-    )
-    parser.add_argument(
-        "-o", "--output", 
-        help="Output file path (default: stdout)"
-    )
-    parser.add_argument(
-        "--no-geometry",
-        action="store_true",
-        help="Disable geometry-based calculation fallback (only use Qto properties)"
-    )
+    parser.add_argument("ifc_file", help="Path to the IFC file")
+    parser.add_argument("element_types", nargs="+", help="IFC element types (e.g., IfcPile IfcWall)")
+    parser.add_argument("-o", "--output", help="Output file path (default: stdout)")
     
     args = parser.parse_args()
     
     try:
-        calculate_from_geometry = not args.no_geometry
-        result = extract_ifc_qto(args.ifc_file, args.element_types, calculate_from_geometry)
+        result = extract_ifc_qto(args.ifc_file, args.element_types)
         json_output = json.dumps(result, indent=2, ensure_ascii=False)
         
         if args.output:
