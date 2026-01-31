@@ -1,0 +1,92 @@
+{
+  "$schema": "https://arcpath.io/schemas/arcpath.json",
+  "language": "python",
+  "runtime": "3.11",
+  "tools": [
+    {
+      "name": "extract-ifc-qto",
+      "description": "Extract Length and Volume quantities from IFC elements using Data Fallback Strategy (Qto → Pset → Type → Geometry)",
+      "entrypoint": "ifc_qto_extract.py",
+      "handler": "extract_ifc_qto",
+      "inputs": {
+        "ifc_file_path": {
+          "type": "file",
+          "description": "Path to the IFC model file to extract quantities from",
+          "accept": [
+            ".ifc",
+            "application/x-step"
+          ]
+        },
+        "element_types": {
+          "type": "array",
+          "description": "List of IFC element types to extract (e.g., ['IfcPile', 'IfcWall', 'IfcColumn'])",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "outputs": {
+        "elements": {
+          "type": "array",
+          "description": "List of extracted elements with quantities",
+          "items": {
+            "type": "object",
+            "properties": {
+              "guid": {
+                "type": "string",
+                "description": "IFC GlobalId"
+              },
+              "type": {
+                "type": "string",
+                "description": "IFC entity type (e.g., IfcPile)"
+              },
+              "name": {
+                "type": "string",
+                "description": "Element name"
+              },
+              "length": {
+                "type": "number",
+                "description": "Length quantity (meters)"
+              },
+              "length_source": {
+                "type": "string",
+                "description": "Source of length value (e.g., Qto_PileBaseQuantities.Length or geometry_calculated)"
+              },
+              "volume": {
+                "type": "number",
+                "description": "Volume quantity (cubic meters)"
+              },
+              "volume_source": {
+                "type": "string",
+                "description": "Source of volume value"
+              }
+            }
+          }
+        },
+        "metadata": {
+          "type": "object",
+          "description": "Extraction metadata",
+          "properties": {
+            "schema": {
+              "type": "string",
+              "description": "IFC schema version (e.g., IFC4, IFC2X3)"
+            },
+            "file_path": {
+              "type": "string",
+              "description": "Path to the source IFC file"
+            },
+            "element_types": {
+              "type": "array",
+              "description": "Element types that were queried"
+            },
+            "count": {
+              "type": "number",
+              "description": "Total number of elements extracted"
+            }
+          }
+        }
+      },
+      "timeout": 300
+    }
+  ]
+}

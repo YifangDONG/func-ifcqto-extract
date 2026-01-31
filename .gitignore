@@ -32,11 +32,14 @@ htmlcov/
 # ============ IFC Files (Test Data) ============
 *.ifc
 !tests/fixtures/*.ifc
+!example/*.ifc
 
 # ============ Output Files ============
 output/
 *.json
 !package.json
+!example/*.json
+!arcpath.json
 logs/
 *.log
 
