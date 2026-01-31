@@ -11,8 +11,8 @@ Output:
     - List of elements with GUID, type, length, and volume quantities
 """
 
-from typing import Set, List, Dict, Optional, Any, Union, Tuple
-from dataclasses import dataclass, field
+from typing import Set, List, Dict, Optional, Any, Tuple
+from dataclasses import dataclass
 from enum import Enum
 import json
 
@@ -26,6 +26,7 @@ try:
     HAS_GEOMETRY_SUPPORT = True
 except ImportError:
     HAS_GEOMETRY_SUPPORT = False
+    np = None  # type: ignore
 
 
 class IFCVersion(Enum):
@@ -105,6 +106,7 @@ class IFCQtoExtractNode:
         """
         self._ifc: Optional[ifcopenshell.file] = None
         self._file_path: Optional[str] = None
+        self._geom_settings = None  # Cached geometry settings
         
         if file_path:
             self.load(file_path)
@@ -155,8 +157,8 @@ class IFCQtoExtractNode:
         Returns:
             Dictionary of Qto property sets
         """
-        all_psets = ifcopenshell.util.element.get_psets(element, qtos_only=True)
-        return {k: v for k, v in all_psets.items() if k.startswith("Qto_")}
+        # qtos_only=True already filters for IfcElementQuantity (Qto_* sets)
+        return ifcopenshell.util.element.get_psets(element, qtos_only=True)
     
     def _find_quantity(
         self, 
@@ -182,16 +184,16 @@ class IFCQtoExtractNode:
                         return (value, full_name)
         return (None, None)
     
-    def _calculate_mesh_volume(self, verts: List[float], faces: List[int]) -> float:
+    def _calculate_mesh_volume(self, verts: List[float], faces: List[int]) -> Optional[float]:
         """
-        Calculate volume of a mesh using signed tetrahedron method.
+        Calculate volume of a mesh using signed tetrahedron method (vectorized).
         
         Args:
             verts: Flat list of vertex coordinates [x1,y1,z1,x2,y2,z2,...]
             faces: Flat list of face indices [f1v1,f1v2,f1v3,f2v1,...]
             
         Returns:
-            Absolute volume of the mesh
+            Absolute volume of the mesh, or None if geometry support unavailable
         """
         if not HAS_GEOMETRY_SUPPORT:
             return None
@@ -199,13 +201,22 @@ class IFCQtoExtractNode:
         vertices = np.array(verts).reshape(-1, 3)
         triangles = np.array(faces).reshape(-1, 3)
         
-        volume = 0.0
-        for tri in triangles:
-            v0, v1, v2 = vertices[tri[0]], vertices[tri[1]], vertices[tri[2]]
-            # Signed volume of tetrahedron formed with origin
-            volume += np.dot(v0, np.cross(v1, v2)) / 6.0
+        # Vectorized volume calculation using signed tetrahedron method
+        v0 = vertices[triangles[:, 0]]
+        v1 = vertices[triangles[:, 1]]
+        v2 = vertices[triangles[:, 2]]
         
-        return abs(volume)
+        # Cross product of v1 and v2, then dot with v0
+        cross = np.cross(v1, v2)
+        volume = np.sum(np.einsum('ij,ij->i', v0, cross)) / 6.0
+        
+        return abs(float(volume))
+    
+    def _get_geom_settings(self):
+        """Get cached geometry settings, creating if needed."""
+        if self._geom_settings is None and HAS_GEOMETRY_SUPPORT:
+            self._geom_settings = ifcopenshell.geom.settings()
+        return self._geom_settings
     
     def _calculate_geometry_quantities(self, element) -> Tuple[Optional[float], Optional[float]]:
         """
@@ -221,7 +232,7 @@ class IFCQtoExtractNode:
             return (None, None)
         
         try:
-            settings = ifcopenshell.geom.settings()
+            settings = self._get_geom_settings()
             shape = ifcopenshell.geom.create_shape(settings, element)
             geometry = shape.geometry
             
