@@ -1,7 +1,7 @@
 {
   "$schema": "https://arcpath.io/schemas/arcpath.json",
   "language": "python",
-  "runtime": "3.11",
+  "runtime": "3.12",
   "tools": [
     {
       "name": "extract-ifc-qto",
